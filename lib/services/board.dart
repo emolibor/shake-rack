@@ -1,5 +1,6 @@
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
+import 'merge.dart';
 import 'store.dart';
 
 /// Bir askılık: kartlar + kartlara gelecek madde şablonu.
@@ -147,6 +148,7 @@ class Board {
   bool toggleRoutine(CompanyCard card, [DateTime? now]) {
     final on = !checkedToday(card, now);
     card.checkedAt = on ? (now ?? DateTime.now()) : null;
+    card.touch(now);
     _log(on ? 'tick' : 'untick', card, 'bugün');
     _commit();
     final (d, t) = routineProgress(now);
@@ -188,6 +190,7 @@ class Board {
       assignedTo: assignedTo,
       notes: notes,
     );
+    card.sortKey = _nextSortKey();
     cards.add(card);
     _log('add', card);
     _commit();
@@ -210,8 +213,11 @@ class Board {
     if (types != null) {
       // mevcut tikleri koru, yeni maddeleri ekle, kaldırılanları sil
       final old = {for (final i in card.items) i.type: i};
-      card.items = types.map((t) => old[t] ?? ProjectItem(type: t)).toList();
+      final now = DateTime.now();
+      card.items =
+          types.map((t) => old[t] ?? ProjectItem(type: t, updatedAt: now)).toList();
     }
+    card.touch();
     _log('edit', card);
     _commit();
   }
@@ -227,6 +233,7 @@ class Board {
     }
     card.deleted = true;
     card.deletedAt = DateTime.now();
+    card.touch();
     _log('delete', card);
     _commit();
   }
@@ -236,6 +243,7 @@ class Board {
     if (!canManage || !card.deleted) return false;
     card.deleted = false;
     card.deletedAt = null;
+    card.touch();
     _log('restore', card);
     _commit();
     return true;
@@ -244,13 +252,30 @@ class Board {
   /// Silinen kartı kalıcı olarak kaldır (askılığı yöneten kişi).
   bool purgeCard(CompanyCard card) {
     if (!canManage || !card.deleted) return false;
-    cards.remove(card);
+    final sharedBoard = isProjects ? store.projectsLinked : isShared;
+    if (!sharedBoard) {
+      cards.remove(card);
+    } else {
+      // ortak askılıkta kayıt kalır (purged) ki diğer telefon geri getirmesin
+      card.purged = true;
+      card.touch();
+    }
     _commit();
     return true;
   }
 
   CompanyCard? cardById(String id) =>
       cards.cast<CompanyCard?>().firstWhere((c) => c!.id == id, orElse: () => null);
+
+  /// Yeni kart ipin sonuna gelsin.
+  double _nextSortKey() {
+    var m = 0.0;
+    for (final c in cards) {
+      if (c.sortKey > m) m = c.sortKey;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch.toDouble();
+    return now > m ? now : m + 1;
+  }
 
   /// Aktif kartlar arasında sırayı değiştir (öncelik).
   void reorderActive(int oldIndex, int newIndex) {
@@ -260,6 +285,12 @@ class Board {
     act.insert(newIndex, moved);
     final rest = cards.where((c) => c.completed || c.deleted).toList();
     cards = [...act, ...rest];
+    // sıra her karta yazılır (son sürükleyen kazanır); bitenler sona
+    final now = DateTime.now();
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].sortKey = i.toDouble();
+      cards[i].sortAt = now;
+    }
     _commit();
   }
 
@@ -276,6 +307,7 @@ class Board {
       item.doneBy = null;
       item.doneAt = null;
     }
+    item.touch();
     _log(item.done ? 'tick' : 'untick', card, _short(item.type));
     final finished = card.allDone;
     _commit();
@@ -287,6 +319,7 @@ class Board {
   bool toggleNote(CompanyCard card) {
     card.completed = !card.completed;
     card.completedAt = card.completed ? DateTime.now() : null;
+    card.touch();
     _log(card.completed ? 'complete' : 'reopen', card);
     _commit();
     return card.completed;
@@ -297,16 +330,23 @@ class Board {
   void applyRenames(Map<String, String> renames) {
     if (renames.isEmpty) return;
     for (final c in cards) {
+      var hit = false;
       for (final it in c.items) {
         final n = renames[it.type];
-        if (n != null) it.type = n;
+        if (n != null) {
+          it.type = n;
+          it.touch();
+          hit = true;
+        }
       }
+      if (hit) c.touch();
     }
   }
 
   void markCompleted(CompanyCard card) {
     card.completed = true;
     card.completedAt = DateTime.now();
+    card.touch();
     _log('complete', card);
     _commit();
   }
@@ -314,6 +354,7 @@ class Board {
   void reopen(CompanyCard card) {
     card.completed = false;
     card.completedAt = null;
+    card.touch();
     _log('reopen', card);
     _commit();
   }
@@ -343,13 +384,12 @@ class Board {
         'cards': cards.map((e) => e.toJson()).toList(),
       };
 
-  /// Diğer telefondan gelen içeriği uygula.
+  /// Diğer telefondan gelen içeriği uygula. Kartlar birleştirilir:
+  /// yerelde yeni olan hiçbir şey kaybolmaz (bkz. merge.dart).
   void applyShared(Map<String, dynamic> d) {
     name = (d['name'] as String?) ?? name;
     template = List<String>.from(d['template'] ?? template);
-    cards = (d['cards'] as List? ?? [])
-        .map((e) => CompanyCard.fromJson(Map<String, dynamic>.from(e)))
-        .toList();
+    cards = mergeCards(cards, parseCards(d['cards']));
   }
 
   /// Paylaşım belgesinden yeni askılık (kopya ya da canlı bağlantı için).
@@ -359,9 +399,7 @@ class Board {
         isProjects: false,
         kind: _kindOf(d['kind']),
         template: List<String>.from(d['template'] ?? const []),
-        cards: (d['cards'] as List? ?? [])
-            .map((e) => CompanyCard.fromJson(Map<String, dynamic>.from(e)))
-            .toList(),
+        cards: parseCards(d['cards']),
       );
 
   factory Board.fromJson(Map<String, dynamic> j) => Board(
@@ -370,9 +408,7 @@ class Board {
         isProjects: false,
         template: List<String>.from(j['template'] ?? const []),
         kind: _kindOf(j['kind']),
-        cards: (j['cards'] as List? ?? [])
-            .map((e) => CompanyCard.fromJson(Map<String, dynamic>.from(e)))
-            .toList(),
+        cards: parseCards(j['cards']),
       )
         ..shareCode = j['shareCode']
         ..role = ShareRole.values

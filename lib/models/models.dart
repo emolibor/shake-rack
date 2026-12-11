@@ -75,19 +75,29 @@ class ProjectItem {
   String? doneBy; // tik atan kişinin id'si
   DateTime? doneAt;
 
-  ProjectItem({required this.type, this.done = false, this.doneBy, this.doneAt});
+  /// Tik / tik kaldırma zamanı — iki telefon aynı maddeyi değiştirirse
+  /// yenisi kazanır (bkz. merge.dart). Eski kayıtlarda yok (= en eski).
+  DateTime? updatedAt;
+
+  ProjectItem(
+      {required this.type, this.done = false, this.doneBy, this.doneAt, this.updatedAt});
+
+  /// Bu madde değişti: zamanını güncelle.
+  void touch([DateTime? now]) => updatedAt = now ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
         'type': type,
         'done': done,
         'doneBy': doneBy,
         'doneAt': doneAt?.toIso8601String(),
+        if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
       };
   factory ProjectItem.fromJson(Map<String, dynamic> j) => ProjectItem(
         type: j['type'],
         done: j['done'] ?? false,
         doneBy: j['doneBy'],
         doneAt: j['doneAt'] != null ? DateTime.parse(j['doneAt']) : null,
+        updatedAt: j['updatedAt'] != null ? DateTime.tryParse('${j['updatedAt']}') : null,
       );
 }
 
@@ -110,6 +120,18 @@ class CompanyCard {
   /// kendiliğinden düşer (veri silinmez, sadece gün değişir).
   DateTime? checkedAt;
 
+  /// Geçmişten de kaldırıldı (kalıcı silme). Veride kalır ki diğer telefonlar
+  /// onu yeniden "ekleme" sanmasın; hiçbir yerde gösterilmez.
+  bool purged;
+
+  /// Kartın kendisi (ad, not, kişi, tamamlandı, silindi) en son ne zaman
+  /// değişti. İki telefon aynı kartı değiştirirse yenisi kazanır.
+  DateTime updatedAt;
+
+  /// İpteki sıra (küçük önce) ve sıranın en son ne zaman değiştiği.
+  double sortKey;
+  DateTime? sortAt;
+
   CompanyCard({
     required this.id,
     required this.name,
@@ -122,10 +144,19 @@ class CompanyCard {
     this.deleted = false,
     this.deletedAt,
     this.checkedAt,
-  }) : createdAt = createdAt ?? DateTime.now();
+    this.purged = false,
+    DateTime? updatedAt,
+    double? sortKey,
+    this.sortAt,
+  })  : createdAt = createdAt ?? DateTime.now(),
+        updatedAt = updatedAt ?? createdAt ?? DateTime.now(),
+        sortKey = sortKey ?? (createdAt ?? DateTime.now()).millisecondsSinceEpoch.toDouble();
 
   List<ProjectItem> get remaining => items.where((i) => !i.done).toList();
   bool get allDone => items.isNotEmpty && items.every((i) => i.done);
+
+  /// Kart değişti: zamanını güncelle.
+  void touch([DateTime? now]) => updatedAt = now ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -139,21 +170,50 @@ class CompanyCard {
         if (deleted) 'deleted': true,
         if (deletedAt != null) 'deletedAt': deletedAt!.toIso8601String(),
         if (checkedAt != null) 'checkedAt': checkedAt!.toIso8601String(),
+        if (purged) 'purged': true,
+        'updatedAt': updatedAt.toIso8601String(),
+        'sortKey': sortKey,
+        if (sortAt != null) 'sortAt': sortAt!.toIso8601String(),
       };
-  factory CompanyCard.fromJson(Map<String, dynamic> j) => CompanyCard(
-        id: j['id'],
-        name: j['name'],
-        items: (j['items'] as List).map((e) => ProjectItem.fromJson(e)).toList(),
-        notes: j['notes'] ?? '',
-        assignedTo: j['assignedTo'],
-        completed: j['completed'] ?? false,
-        createdAt: DateTime.parse(j['createdAt']),
-        completedAt:
-            j['completedAt'] != null ? DateTime.parse(j['completedAt']) : null,
-        deleted: j['deleted'] ?? false,
-        deletedAt: j['deletedAt'] != null ? DateTime.parse(j['deletedAt']) : null,
-        checkedAt: j['checkedAt'] != null ? DateTime.tryParse(j['checkedAt']) : null,
-      );
+  factory CompanyCard.fromJson(Map<String, dynamic> j) {
+    final created = DateTime.parse(j['createdAt']);
+    return CompanyCard(
+      id: j['id'],
+      name: j['name'],
+      items: (j['items'] as List)
+          .map((e) => ProjectItem.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+      notes: j['notes'] ?? '',
+      assignedTo: j['assignedTo'],
+      completed: j['completed'] ?? false,
+      createdAt: created,
+      completedAt: j['completedAt'] != null ? DateTime.parse(j['completedAt']) : null,
+      deleted: j['deleted'] ?? false,
+      deletedAt: j['deletedAt'] != null ? DateTime.parse(j['deletedAt']) : null,
+      checkedAt: j['checkedAt'] != null ? DateTime.tryParse(j['checkedAt']) : null,
+      purged: j['purged'] ?? false,
+      // eski kayıt: değişim zamanı bilinmiyor → en eski sayılır (bulut kazanır)
+      updatedAt: j['updatedAt'] != null
+          ? DateTime.tryParse('${j['updatedAt']}')
+          : DateTime.fromMillisecondsSinceEpoch(0),
+      sortKey: (j['sortKey'] as num?)?.toDouble(),
+      sortAt: j['sortAt'] != null ? DateTime.tryParse('${j['sortAt']}') : null,
+    );
+  }
+}
+
+/// Kart listesini oku. Eski kayıtlarda sıra bilgisi yoktur: listedeki yer
+/// sıra sayılır (sürükleyerek verilen sıra korunur).
+List<CompanyCard> parseCards(dynamic raw) {
+  final list = raw is List ? raw : const [];
+  final out = <CompanyCard>[];
+  for (var i = 0; i < list.length; i++) {
+    final j = Map<String, dynamic>.from(list[i] as Map);
+    final c = CompanyCard.fromJson(j);
+    if (j['sortKey'] == null) c.sortKey = i.toDouble();
+    out.add(c);
+  }
+  return out;
 }
 
 /// Ortak askılıklarda yapılan bir işlem (Geçmiş sekmesi için).

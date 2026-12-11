@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/models.dart';
 import 'board.dart';
+import 'merge.dart';
 
 /// Tüm uygulama durumu.
 ///
@@ -39,6 +40,7 @@ class RackStore extends ChangeNotifier {
   static const _kAdminKey = 'admin_key_v1';
   static const _kLegacyPending = 'legacy_projects_pending_v1';
   static const _kProjectsAccess = 'projects_access_v1';
+  static const _kDirty = 'dirty_boards_v1'; // buluta gönderilmeyi bekleyenler
 
   final _uuid = const Uuid();
 
@@ -162,7 +164,6 @@ class RackStore extends ChangeNotifier {
 
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sub;
   int _revision = 0;
-  Timer? _debounce;
 
   Member get me => members.firstWhere((m) => m.id == currentMemberId,
       orElse: () => members.first);
@@ -181,10 +182,8 @@ class RackStore extends ChangeNotifier {
   Future<void> load() async {
     final p = await SharedPreferences.getInstance();
     final c = p.getString(_kCards);
-    if (c != null) {
-      projects.cards =
-          (jsonDecode(c) as List).map((e) => CompanyCard.fromJson(e)).toList();
-    }
+    if (c != null) projects.cards = parseCards(jsonDecode(c));
+    _dirty.addAll(p.getStringList(_kDirty) ?? const []);
     boardOrder = p.getStringList(_kBoardOrder) ?? [];
     // Yeni kurulum: hiç veri yok → Projeler gizli başlar (sıradan kullanıcı).
     final fresh = !p.containsKey(_kCards) &&
@@ -309,6 +308,7 @@ class RackStore extends ChangeNotifier {
     }
     await p.setBool(_kLegacyPending, legacyProjectsPending);
     await p.setString(_kProjectsAccess, projectsAccess);
+    await p.setStringList(_kDirty, _dirty.toList());
   }
 
   /// Grupla paylaşılan veri. Özel askılıklar burada YOK.
@@ -319,10 +319,9 @@ class RackStore extends ChangeNotifier {
         'projectsName': projects.name,
       };
 
+  /// Buluttaki ayarları (ad, maddeler, ekip) uygula; kartlar ayrıca
+  /// birleştirilir (bkz. applyProjectsSnapshot).
   void _applyCloud(Map<String, dynamic> d) {
-    projects.cards = (d['cards'] as List? ?? [])
-        .map((e) => CompanyCard.fromJson(Map<String, dynamic>.from(e)))
-        .toList();
     final pn = d['projectsName'] as String?;
     if (pn != null && pn.trim().isNotEmpty) projects.name = pn;
     final pt = d['projectTypes'] as List?;
@@ -415,6 +414,10 @@ class RackStore extends ChangeNotifier {
     if (isAdmin) {
       await _becomeAdmin();
     } else {
+      // Yetki daha önce verilmişse Projeler'i hemen dinle. (Eski hata: yetki
+      // değişmediği için dinleme hiç başlamıyor, telefon eski listeyle
+      // kalıyor ve ilk tikte eski listeyi buluta yazıp yenileri siliyordu.)
+      if (projectsLinked) _listen();
       _listenMe();
     }
     _listenMyJoins();
@@ -600,12 +603,17 @@ class RackStore extends ChangeNotifier {
       rackCode = '';
       projectsHidden = false;
       projectsEverUsed = true;
+      // eski yerel kopya yöneticinin askılığına karışmasın
+      projects.cards = [];
+      _dirty.remove(projects.id);
       _syncProjectsShareState();
       _listen();
     } else if (!projectsLinked && before) {
       // yetki kaldırıldı → Projeler bu telefondan kalkar
       _sub?.cancel();
       _sub = null;
+      _pushTimers.remove(projects.id)?.cancel();
+      _dirty.remove(projects.id);
       projects.cards = [];
       projectsLog = [];
       projectsHidden = true;
@@ -633,36 +641,17 @@ class RackStore extends ChangeNotifier {
 
   bool get syncing => firebaseReady && signedIn && projectsLinked;
 
-  Map<String, dynamic> _toCloud() => isAdmin
+  /// Yöneticinin Projeler ayarları (kartlar hariç; onlar birleştirilerek yazılır).
+  Map<String, dynamic> _projectsExtra() => isAdmin
       ? {
-          ...sharedJson(),
+          'members': members.map((e) => e.toJson()).toList(),
+          'projectTypes': projects.template,
+          'projectsName': projects.name,
           'revision': _revision,
-          'updatedAt': FieldValue.serverTimestamp(),
-          'updatedBy': deviceId,
         }
-      : {
-          // yetkili kullanıcı sadece kartları yazar (kurallar ayarları korur)
-          'cards': projects.cards.map((e) => e.toJson()).toList(),
-          'revision': _revision,
-          'updatedAt': FieldValue.serverTimestamp(),
-          'updatedBy': deviceId,
-        };
+      : {'revision': _revision}; // yetkili kullanıcı sadece kartları yazar
 
-  /// Yazmaları 300 ms toplayıp tek seferde gönderir (hızlı tik atmalarda).
-  void _pushCloud() {
-    if (!syncing || !projects.canEdit) return;
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 300), () async {
-      _revision++;
-      try {
-        await _doc.set(_toCloud(), SetOptions(merge: true));
-        syncStatus = 'Eşitlendi';
-      } catch (e) {
-        syncStatus = 'Kaydedilemedi (yetki / bağlantı)';
-      }
-      notifyListeners();
-    });
-  }
+  void _pushCloud() => _schedulePush(projects);
 
   void _listen() {
     _sub?.cancel();
@@ -671,11 +660,15 @@ class RackStore extends ChangeNotifier {
     notifyListeners();
     _sub = _doc.snapshots().listen((snap) async {
       if (!snap.exists) return;
-      applyProjectsSnapshot(snap.data()!, pending: _debounce?.isActive ?? false);
+      applyProjectsSnapshot(snap.data()!, pending: _pushPending(projects));
       if (isAdmin) _trimLog(_doc, projectsLog, isOwner: true);
       await _saveLocal();
       syncStatus = snap.metadata.isFromCache ? 'Çevrimdışı' : 'Eşitlendi';
       notifyListeners();
+      // bağlantı geri geldi ve gönderilmeyi bekleyen değişiklik var → gönder
+      if (!snap.metadata.isFromCache && _dirty.contains(projects.id)) {
+        _schedulePush(projects);
+      }
     }, onError: (_) {
       syncStatus = 'Erişim yok';
       notifyListeners();
@@ -683,11 +676,15 @@ class RackStore extends ChangeNotifier {
   }
 
   /// Projeler belgesinin son halini uygula (içerik, kişiler, geçmiş).
+  /// Kartlar her zaman BİRLEŞTİRİLİR: buluttaki yeni kartlar gelir, buradaki
+  /// yeni değişiklikler kalır. Ayarlar (ad, maddeler, ekip) kendi yazdığımız
+  /// ya da gönderilmeyi bekleyen bir değişiklik varsa ezilmez.
   void applyProjectsSnapshot(Map<String, dynamic> d, {bool pending = false}) {
     projectsOwner = d['owner'] as String?;
     projectsLog = _parseLog(d['log']);
     _absorbMembers(projects, d['people']);
     _syncProjectsShareState();
+    projects.cards = mergeCards(projects.cards, parseCards(d['cards']));
     if (d['updatedBy'] != deviceId && !pending) {
       _applyCloud(d);
       if (memberById(currentMemberId) == null) currentMemberId = members.first.id;
@@ -699,9 +696,101 @@ class RackStore extends ChangeNotifier {
   /// askılıklar kendi paylaşım belgesine gider; diğerleri sadece yerelde kalır.
   void boardChanged(Board b) {
     notifyListeners();
+    if (b.isProjects && syncing && b.canEdit) _dirty.add(b.id);
+    if (b.isShared && b.canEdit && custom.contains(b) && !b.isProjects) _dirty.add(b.id);
     _saveLocal();
     if (b.isProjects) _pushCloud();
     if (b.isShared && b.canEdit && custom.contains(b)) _pushShared(b);
+  }
+
+  // ---------- buluta yazma: oku → birleştir → yaz ----------
+
+  /// Gönderilmeyi bekleyen askılıklar (çevrimdışıyken / hata olunca kalır,
+  /// bağlantı gelince gönderilir; uygulama kapanıp açılsa da unutulmaz).
+  final Set<String> _dirty = {};
+  final Map<String, Timer> _pushTimers = {};
+  final Map<String, int> _pushFails = {};
+  final Set<String> _pushing = {};
+
+  bool _pushPending(Board b) =>
+      (_pushTimers[b.id]?.isActive ?? false) || _pushing.contains(b.id);
+
+  /// Yazmaları 300 ms toplayıp tek seferde gönderir (hızlı tik atmalarda).
+  void _schedulePush(Board b, {Duration delay = const Duration(milliseconds: 300)}) {
+    if (!firebaseReady || !signedIn) return;
+    _pushTimers[b.id]?.cancel();
+    _pushTimers[b.id] = Timer(delay, () => _pushNow(b));
+  }
+
+  /// Tek işlemde: buluttaki son hali oku, yereldekiyle birleştir, yaz.
+  /// Böylece hiçbir telefon diğerinin yeni eklediklerini ezmez.
+  Future<void> _pushNow(Board b) async {
+    if (_pushing.contains(b.id)) {
+      _schedulePush(b); // bitince tekrar
+      return;
+    }
+    final ref = b.isProjects ? _doc : (b.shareCode == null ? null : _shareDoc(b.shareCode!));
+    if (ref == null || !b.canEdit) return;
+    if (b.isProjects && !syncing) return;
+    final creator = b.isProjects ? isAdmin : b.role == ShareRole.owner;
+    _pushing.add(b.id);
+    _dirty.remove(b.id);
+    if (b.isProjects) _revision++;
+    try {
+      final merged = await _db.runTransaction<List<CompanyCard>>((tx) async {
+        final snap = await tx.get(ref);
+        if (!snap.exists && !creator) throw StateError('belge yok');
+        final remote = snap.exists ? parseCards(snap.data()!['cards']) : <CompanyCard>[];
+        final m = mergeCards(b.cards, remote);
+        final data = <String, dynamic>{
+          if (b.isProjects)
+            ..._projectsExtra()
+          else if (creator) ...{
+            'name': b.name,
+            'kind': b.kind.name,
+            'template': b.template,
+          },
+          'cards': m.map((e) => e.toJson()).toList(),
+          'updatedBy': deviceId,
+          'updatedAt': FieldValue.serverTimestamp(),
+        };
+        if (snap.exists) {
+          tx.update(ref, data);
+        } else {
+          // belge hiç yoksa (sahip / yönetici) sahiplik alanlarıyla oluştur
+          tx.set(ref, {
+            ...data,
+            'owner': uid,
+            'ownerName': profile.name,
+            if (b.isProjects) 'access': <String, String>{},
+            b.isProjects ? 'people' : 'members': {uid: _meEntry(ShareRole.owner)},
+            if (!b.isProjects) 'permission': b.shareCanEdit ? 'edit' : 'view',
+            if (!b.isProjects) 'allowCopy': b.allowCopy,
+            'log': <dynamic>[],
+          });
+        }
+        return m;
+      }, timeout: const Duration(seconds: 25));
+      // işlem sürerken yapılan yeni değişiklikler kaybolmasın
+      b.cards = mergeCards(b.cards, merged);
+      _pushFails.remove(b.id);
+      if (b.isProjects) syncStatus = 'Eşitlendi';
+    } catch (e) {
+      _dirty.add(b.id);
+      final n = (_pushFails[b.id] ?? 0) + 1;
+      _pushFails[b.id] = n;
+      if (b.isProjects) syncStatus = 'Kaydedilemedi (bağlantı / yetki) — yeniden denenecek';
+      // artan aralıkla yeniden dene: 5 s, 10 s, 20 s … en çok 60 s
+      final wait = Duration(seconds: (5 * (1 << (n - 1))).clamp(5, 60));
+      _schedulePush(b, delay: wait);
+    } finally {
+      _pushing.remove(b.id);
+    }
+    notifyListeners();
+    await _saveLocal();
+    if (_dirty.contains(b.id) && !(_pushTimers[b.id]?.isActive ?? false)) {
+      _schedulePush(b);
+    }
   }
 
   // ---------- özel askılıklar ----------
@@ -739,7 +828,6 @@ class RackStore extends ChangeNotifier {
 
   static const _codeChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   final Map<String, StreamSubscription> _shareSubs = {};
-  final Map<String, Timer> _shareTimers = {};
 
   static String newShareCode([Random? rnd]) {
     final r = rnd ?? Random.secure();
@@ -1051,24 +1139,13 @@ class RackStore extends ChangeNotifier {
 
   void _unlistenShared(Board b) {
     _shareSubs.remove(b.id)?.cancel();
-    _shareTimers.remove(b.id)?.cancel();
+    _pushTimers.remove(b.id)?.cancel();
+    _dirty.remove(b.id);
   }
 
   void _pushShared(Board b) {
-    if (!firebaseReady || b.shareCode == null) return;
-    _shareTimers[b.id]?.cancel();
-    _shareTimers[b.id] = Timer(const Duration(milliseconds: 400), () async {
-      final code = b.shareCode;
-      if (code == null) return;
-      final owner = b.role == ShareRole.owner;
-      try {
-        await _shareDoc(code).set({
-          if (owner) ...b.sharePayload() else 'cards': b.cards.map((e) => e.toJson()).toList(),
-          'updatedBy': deviceId,
-          'updatedAt': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
-      } catch (_) {/* çevrimdışı ya da yetki yok */}
-    });
+    if (b.shareCode == null) return;
+    _schedulePush(b);
   }
 
   void _listenShared(Board b) {
@@ -1091,14 +1168,16 @@ class RackStore extends ChangeNotifier {
         if (!snap.metadata.isFromCache) ended();
         return;
       }
-      final pending = _shareTimers[b.id]?.isActive ?? false;
-      applySharedSnapshot(b, snap.data()!, pending: pending);
+      applySharedSnapshot(b, snap.data()!, pending: _pushPending(b));
       await _saveLocal();
+      if (!snap.metadata.isFromCache && _dirty.contains(b.id)) _schedulePush(b);
     }, onError: (_) => ended());
   }
 
   /// Paylaşım belgesindeki son durumu askılığa uygula: içerik, izinler, üyeler.
   void applySharedSnapshot(Board b, Map<String, dynamic> d, {bool pending = false}) {
+    // kartlar her zaman birleştirilir; ad/şablon kendi yazdığımızsa ezilmez
+    b.cards = mergeCards(b.cards, parseCards(d['cards']));
     if (d['updatedBy'] != deviceId && !pending) b.applyShared(d);
     if (b.role != ShareRole.owner) {
       final mine = (d['members'] is Map) ? (d['members'] as Map)[uid] : null;
@@ -1307,7 +1386,7 @@ class RackStore extends ChangeNotifier {
     final b = a.boardId == Board.projectsId ? projects : boardById(a.boardId);
     if (b == null || !b.canManage) return null;
     final c = b.cardById(a.cardId);
-    if (c == null || !c.deleted) return null;
+    if (c == null || !c.deleted || c.purged) return null;
     return (board: b, card: c);
   }
 
@@ -1327,11 +1406,10 @@ class RackStore extends ChangeNotifier {
     for (final s in _shareSubs.values) {
       s.cancel();
     }
-    for (final t in _shareTimers.values) {
+    for (final t in _pushTimers.values) {
       t.cancel();
     }
     _sub?.cancel();
-    _debounce?.cancel();
     super.dispose();
   }
 }
