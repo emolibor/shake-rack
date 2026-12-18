@@ -191,7 +191,7 @@ class Board {
       notes: notes,
     );
     card.sortKey = _nextSortKey();
-    cards.add(card);
+    cards.insert(0, card);
     _log('add', card);
     _commit();
     return card;
@@ -267,14 +267,18 @@ class Board {
   CompanyCard? cardById(String id) =>
       cards.cast<CompanyCard?>().firstWhere((c) => c!.id == id, orElse: () => null);
 
-  /// Yeni kart ipin sonuna gelsin.
+  /// Yeni kart ipin en başına (en üste) gelsin.
+  ///
+  /// Sıra küçükten büyüğe olduğu için yeni karta en küçük anahtar verilir.
+  /// Anahtar eksi zaman damgasıdır: iki telefon aynı anda kart eklerse
+  /// sonradan eklenen yine üstte kalır.
   double _nextSortKey() {
     var m = 0.0;
     for (final c in cards) {
-      if (c.sortKey > m) m = c.sortKey;
+      if (c.sortKey < m) m = c.sortKey;
     }
-    final now = DateTime.now().millisecondsSinceEpoch.toDouble();
-    return now > m ? now : m + 1;
+    final now = -DateTime.now().millisecondsSinceEpoch.toDouble();
+    return now < m ? now : m - 1;
   }
 
   /// Aktif kartlar arasında sırayı değiştir (öncelik).

@@ -12,12 +12,13 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     store = RackStore();
-    // Sıra = öncelik: Örnek, Mavi Ambalaj, Kuzey Lojistik
-    final ornek = store.addCard('Örnek Tekstil',
-        ['Mimari Proje', 'Elektrik Projesi', 'Yangın Algılama Projesi']);
+    // Sıra = öncelik: Örnek, Mavi Ambalaj, Kuzey Lojistik.
+    // Yeni kart en üste geldiği için sondan başa doğru eklenir.
+    store.addCard('Kuzey Lojistik', ['Mimari Proje', 'Paratoner Projesi']);
     store.addCard('Mavi Ambalaj', ['Elektrik Projesi', 'Raf Yerleşim Projesi'],
         assignedTo: 'friend');
-    store.addCard('Kuzey Lojistik', ['Mimari Proje', 'Paratoner Projesi']);
+    final ornek = store.addCard('Örnek Tekstil',
+        ['Mimari Proje', 'Elektrik Projesi', 'Yangın Algılama Projesi']);
     // Örnek'nın elektriğini Kullanıcı 1 çizdi
     store.toggleItem(ornek, ornek.items[1]);
     bot = RackAssistant(store);

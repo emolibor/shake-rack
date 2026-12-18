@@ -173,17 +173,31 @@ void main() {
       expect(s.projects.live.map((c) => c.name), ['A']);
     });
 
-    test('sürükleyince sıra kartlara yazılır, yeni kart sona gelir', () {
+    test('yeni kart en üste gelir, sürükleyince sıra kartlara yazılır', () {
       final s = RackStore();
       final b = s.addBoard('Reels', ['Instagram']);
       final c1 = b.addCard('Bir', b.template);
       final c2 = b.addCard('İki', b.template);
-      b.reorderActive(1, 0);
       expect(b.active.map((c) => c.name), ['İki', 'Bir']);
       expect(c2.sortKey < c1.sortKey, isTrue);
+      b.reorderActive(0, 2); // İki'yi alta sürükle
+      expect(b.active.map((c) => c.name), ['Bir', 'İki']);
+      expect(c1.sortKey < c2.sortKey, isTrue);
       final c3 = b.addCard('Üç', b.template);
-      expect(c3.sortKey > c1.sortKey, isTrue);
-      expect(b.active.map((c) => c.name), ['İki', 'Bir', 'Üç']);
+      expect(c3.sortKey < c1.sortKey, isTrue);
+      expect(b.active.map((c) => c.name), ['Üç', 'Bir', 'İki']);
+    });
+
+    test('yeni kart diğer telefonla birleşince de en üstte kalır', () {
+      final s = RackStore();
+      final b = s.addBoard('Reels', ['Instagram']);
+      b.addCard('Eski', b.template);
+      final yeni = b.addCard('Yeni', b.template);
+      // bulutta eski sıra bilgisiyle (artı anahtarlı) kartlar var
+      final remote = parseCards(json([card('a', 'A', sortKey: 0), card('b', 'B', sortKey: 1)]));
+      final merged = mergeCards(b.cards, remote);
+      expect(merged.first.id, yeni.id);
+      expect(merged.map((c) => c.name), ['Yeni', 'Eski', 'A', 'B']);
     });
 
     test('ortak askılıkta kalıcı silme geçmişten de düşer', () {
